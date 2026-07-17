@@ -17,6 +17,7 @@ class QComboBox;
 class QCheckBox;
 class QPlainTextEdit;
 class QTabWidget;
+class QLabel;
 
 class MainWindow : public QMainWindow
 {
@@ -33,8 +34,13 @@ private slots:
     void onPreview();                            // 刷新命令预览
     void onLaunch();                             // 拉起浏览器
 
+    void onEnvironmentChanged(int index);
+    void onAddEnvironment();
+    void onSaveEnvironment();
+    void onDeleteEnvironment();
     void onBrowseChrome();                       // 浏览选择 chrome.exe
     void onBrowseUserData();                     // 浏览选择用户数据目录
+    void onRefreshProxyDiagnostics();
     void onTrayActivated(QSystemTrayIcon::ActivationReason reason);
     void onTrayShow();
     void onTrayExitAll();
@@ -54,6 +60,7 @@ private:
     QWidget *buildProxyTab();
     QWidget *buildHardwareTab();
     QWidget *buildGeoLangTab();
+    QWidget *buildDiagnosticsTab();
 
     void collectFromUi();   // UI 控件 -> m_config / m_launch
     void pushToUi();
@@ -62,6 +69,21 @@ private:
 
     // 获取活动指纹路径(固定:程序目录/configs/userFingerprint.json)
     QString getActiveConfigPath() const;
+    QString getProxyDiagnosticsPath() const;
+    QString getEnvironmentsPath() const;
+    void refreshProxyDiagnostics();
+    QJsonObject buildUiStateSnapshot();
+    void applyUiStateSnapshot(const QJsonObject &root);
+    QJsonObject loadEnvironmentStore() const;
+    bool saveEnvironmentStore(const QJsonObject &store) const;
+    void loadEnvironments();
+    void populateEnvironmentCombo(const QJsonObject &store);
+    bool saveCurrentEnvironmentSnapshot();
+    bool applyEnvironmentSnapshot(const QString &environmentId,
+                                  const QJsonObject &store);
+    QString makeEnvironmentId() const;
+    QString defaultEnvironmentUserDataDir(const QString &name,
+                                          const QString &environmentId) const;
 
     // 获取指纹预设文件路径(fingerprints/code.json)
     QString getFingerprintPresetPath(const QString &code) const;
@@ -96,6 +118,7 @@ private:
 
     // --- 基本设置 ---
     QComboBox      *m_presetCombo    = nullptr;
+    QComboBox      *m_environmentCombo = nullptr;
     QLineEdit      *m_chromePathEdit = nullptr;
     QLineEdit      *m_userDataEdit   = nullptr;
     QLineEdit      *m_fpFileEdit     = nullptr;
@@ -136,12 +159,18 @@ private:
     // --- 命令预览 ---
     QPlainTextEdit *m_previewBox = nullptr;
 
+    // --- 代理诊断 ---
+    QLabel *m_proxyDiagnosticsSummary = nullptr;
+    QPlainTextEdit *m_proxyDiagnosticsBox = nullptr;
+
     // 启动中标记:首次加载预设时不弹信息框
     bool m_startingUp = true;
     bool m_quitRequested = false;
     bool m_showTrayHint = true;
     bool m_skipNextGeoLangBaselineUpdate = false;
     bool m_geoLangBaselineValid = false;
+    bool m_loadingEnvironment = false;
+    QString m_currentEnvironmentId;
     double m_geoLangBaselineLongitude = 0.0;
     double m_geoLangBaselineLatitude = 0.0;
     QString m_geoLangBaselineLanguagesJs;

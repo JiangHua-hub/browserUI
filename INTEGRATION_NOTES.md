@@ -61,23 +61,23 @@ Do not rename these without coordinating the Chromium-side certificate usage.
 - Added a Chrome 119 custom uTLS ClientHello path. `Chrome_119` now uses
   `HelloCustom` with a project-owned spec instead of falling back to
   `HelloChrome_120`.
+- Added HTTP/2 replay in the Go proxy for browser-side MITM connections that
+  negotiate `h2`. The proxy re-emits outbound HTTP/2 with an automatically
+  resolved Chrome-style profile for SETTINGS order, pseudo-header order,
+  common header order, DATA forwarding, and WINDOW_UPDATE. Set
+  `tls.http2_fingerprint.mode = "disabled"` to temporarily fall back to the
+  previous byte-forwarding behavior.
 
-## Not Yet Implemented
+## Remaining Protocol Work
 
-The current Go proxy still forwards browser HTTP/2 bytes after MITM. It parses
-`tls.http2_fingerprint`, but it does not yet rewrite HTTP/2 frames or guarantee
-custom SETTINGS / pseudo-header ordering on outbound requests.
+The current HTTP/2 replay path covers the first practical layer of frame-level
+control, but exact browser parity still needs packet-capture validation and
+more detailed behavior matching.
 
 The Chrome 119 ClientHello now has a custom spec path, but exact JA3/JA4 parity
 should still be verified against packet captures from the target Chromium 119
 runtime before treating it as a final fingerprint fixture.
 
-The next protocol-engine phase should implement an explicit HTTP/2 translation
-layer:
-
-1. Terminate browser-side TLS.
-2. Decode HTTP/1.1 and HTTP/2 requests from the browser.
-3. Re-emit upstream HTTP/2 with configured SETTINGS, WINDOW_UPDATE behavior,
-   pseudo-header order, regular header order, priority behavior, and ALPN.
-4. Add reproducible tests for HTTP/2 profile serialization and frame-level
-   outbound behavior.
+The next protocol-engine phase should refine HPACK dynamic table behavior,
+priority behavior, long-lived upstream connection reuse, large upload flow
+control, and frame-level comparison tests against captured Chromium traffic.

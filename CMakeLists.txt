@@ -61,6 +61,8 @@ add_custom_command(
         proxy-go/main.go
         proxy-go/certificate.go
         proxy-go/certmanager.go
+        proxy-go/http2_replay.go
+        proxy-go/diagnostics.go
         proxy-go/go.mod
         proxy-go/go.sum
     COMMENT "Building Go MITM/uTLS proxy"

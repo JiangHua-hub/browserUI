@@ -3,21 +3,27 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 func TestClientHelloIDFromProfile(t *testing.T) {
@@ -144,6 +150,48 @@ func TestClientHelloIDFromProfileRejectsInvalidValues(t *testing.T) {
 	}
 }
 
+func TestBrowserALPNProtocolsRequiresExplicitNegotiation(t *testing.T) {
+	tests := []struct {
+		name       string
+		negotiated string
+		want       []string
+	}{
+		{name: "h2", negotiated: "h2", want: []string{"h2"}},
+		{name: "http1", negotiated: "http/1.1", want: []string{"http/1.1"}},
+		{name: "empty", negotiated: "", want: []string{"http/1.1"}},
+		{name: "unknown", negotiated: "spdy/3", want: []string{"http/1.1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := browserALPNProtocols(tt.negotiated); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("browserALPNProtocols(%q) = %#v, want %#v", tt.negotiated, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestHTTP2ReplayEnabledMode(t *testing.T) {
+	server := proxyServer{}
+	if !server.http2ReplayEnabled() {
+		t.Fatal("empty mode should enable HTTP/2 replay")
+	}
+
+	server.tlsConfig.HTTP2Profile.Mode = "disabled"
+	if server.http2ReplayEnabled() {
+		t.Fatal("disabled mode should disable HTTP/2 replay")
+	}
+
+	server.tlsConfig.HTTP2Profile.Mode = "auto"
+	if !server.http2ReplayEnabled() {
+		t.Fatal("auto mode should enable HTTP/2 replay")
+	}
+
+	server.tlsConfig.HTTP2Profile.Mode = "replay"
+	if !server.http2ReplayEnabled() {
+		t.Fatal("replay mode should enable HTTP/2 replay")
+	}
+}
+
 func TestLoadProfileParsesTLSAndHTTP2Fingerprint(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "profile.json")
 	configJSON := []byte(`{
@@ -201,6 +249,438 @@ func TestLoadProfileParsesTLSAndHTTP2Fingerprint(t *testing.T) {
 	wantPseudoHeaders := []string{":method", ":authority", ":scheme", ":path"}
 	if !reflect.DeepEqual(cfg.TLS.HTTP2Profile.PseudoHeaderOrder, wantPseudoHeaders) {
 		t.Fatalf("PseudoHeaderOrder = %#v, want %#v", cfg.TLS.HTTP2Profile.PseudoHeaderOrder, wantPseudoHeaders)
+	}
+}
+
+func TestResolveHTTP2ProfileDefaultsToChrome119(t *testing.T) {
+	profile := resolveHTTP2Profile(tlsProfile{UTLSProfile: "Chrome_119"})
+
+	if profile.Name != "Chrome_119" {
+		t.Fatalf("Name = %q, want Chrome_119", profile.Name)
+	}
+	wantSettings := []http2.Setting{
+		{ID: http2.SettingHeaderTableSize, Val: 65536},
+		{ID: http2.SettingEnablePush, Val: 0},
+		{ID: http2.SettingMaxConcurrentStreams, Val: 1000},
+		{ID: http2.SettingInitialWindowSize, Val: 6291456},
+		{ID: http2.SettingMaxHeaderListSize, Val: 262144},
+	}
+	if !reflect.DeepEqual(profile.Settings, wantSettings) {
+		t.Fatalf("Settings = %#v, want %#v", profile.Settings, wantSettings)
+	}
+	if profile.ConnectionWindowUpdate != 15663105 {
+		t.Fatalf("ConnectionWindowUpdate = %d, want 15663105", profile.ConnectionWindowUpdate)
+	}
+	if !reflect.DeepEqual(profile.PseudoHeaderOrder, []string{":method", ":authority", ":scheme", ":path"}) {
+		t.Fatalf("PseudoHeaderOrder = %#v", profile.PseudoHeaderOrder)
+	}
+}
+
+func TestResolveHTTP2ProfileKeepsLegacyOverrides(t *testing.T) {
+	profile := resolveHTTP2Profile(tlsProfile{
+		UTLSProfile: "Chrome_119",
+		HTTP2Profile: http2Fingerprint{
+			SettingsFrame: map[string]uint32{
+				"HEADER_TABLE_SIZE":   32768,
+				"INITIAL_WINDOW_SIZE": 1048576,
+			},
+			PseudoHeaderOrder: []string{":method", ":path", ":authority", ":scheme"},
+		},
+	})
+
+	if got := settingValue(profile.Settings, http2.SettingHeaderTableSize, 0); got != 32768 {
+		t.Fatalf("HEADER_TABLE_SIZE = %d, want 32768", got)
+	}
+	if got := settingValue(profile.Settings, http2.SettingInitialWindowSize, 0); got != 1048576 {
+		t.Fatalf("INITIAL_WINDOW_SIZE = %d, want 1048576", got)
+	}
+	if !reflect.DeepEqual(profile.PseudoHeaderOrder, []string{":method", ":path", ":authority", ":scheme"}) {
+		t.Fatalf("PseudoHeaderOrder = %#v", profile.PseudoHeaderOrder)
+	}
+}
+
+func TestHTTP2ReplayClientWritesChromeProfileFrames(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- assertHTTP2ReplayFrames(serverConn)
+	}()
+
+	client, err := newHTTP2ReplayClient(clientConn, resolveHTTP2Profile(tlsProfile{UTLSProfile: "Chrome_119"}))
+	if err != nil {
+		t.Fatalf("newHTTP2ReplayClient returned error: %v", err)
+	}
+	defer client.Close()
+
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/path?q=1", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/119.0.0.0")
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+
+	resp, err := client.RoundTrip(req)
+	if err != nil {
+		if serverErr := waitForServer(serverErr); serverErr != nil {
+			t.Logf("server error: %v", serverErr)
+		}
+		t.Fatalf("RoundTrip returned error: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("StatusCode = %d, want 200", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		if serverErr := waitForServer(serverErr); serverErr != nil {
+			t.Logf("server error: %v", serverErr)
+		}
+		t.Fatalf("read body: %v", err)
+	}
+	if string(body) != "ok" {
+		t.Fatalf("body = %q, want ok", body)
+	}
+
+	if err := waitForServer(serverErr); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServeHTTP2ReplayEndToEndWithBufferedResponse(t *testing.T) {
+	originLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen origin: %v", err)
+	}
+	defer originLn.Close()
+
+	const responseSize = 128 * 1024
+	originErr := make(chan error, 1)
+	go func() {
+		originErr <- serveHTTP2OriginOnce(originLn, responseSize)
+	}()
+
+	upstreamConn, err := net.Dial("tcp", originLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial origin: %v", err)
+	}
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy side: %v", err)
+	}
+	defer proxyLn.Close()
+
+	proxyErr := make(chan error, 1)
+	proxyServer := proxyServer{tlsConfig: tlsProfile{UTLSProfile: "Chrome_119"}}
+	go func() {
+		conn, err := proxyLn.Accept()
+		if err != nil {
+			proxyErr <- err
+			return
+		}
+		proxyErr <- proxyServer.serveHTTP2Replay(conn, upstreamConn)
+	}()
+
+	transport := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+			dialer := net.Dialer{}
+			return dialer.DialContext(ctx, "tcp", proxyLn.Addr().String())
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	req, err := http.NewRequest(http.MethodGet, "http://example.com/end-to-end?x=1", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/119.0.0.0")
+	req.Header.Set("Accept", "text/html")
+
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip returned error: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("StatusCode = %d, want 200", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if len(body) != responseSize {
+		t.Fatalf("body len = %d, want %d", len(body), responseSize)
+	}
+
+	_ = resp.Body.Close()
+	transport.CloseIdleConnections()
+	if err := waitForServer(originErr); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-proxyErr:
+		if err != nil {
+			t.Fatalf("proxy returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy did not finish")
+	}
+}
+
+func TestServeHTTP2ReplayHandlesConcurrentRequests(t *testing.T) {
+	originLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen origin: %v", err)
+	}
+	defer originLn.Close()
+
+	originErr := make(chan error, 1)
+	go func() {
+		conn, err := originLn.Accept()
+		if err != nil {
+			originErr <- err
+			return
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		server := &http2.Server{}
+		server.ServeConn(conn, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, r.URL.Path)
+		})})
+		originErr <- nil
+	}()
+
+	upstreamConn, err := net.Dial("tcp", originLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial origin: %v", err)
+	}
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy side: %v", err)
+	}
+	defer proxyLn.Close()
+
+	proxyErr := make(chan error, 1)
+	proxyServer := proxyServer{tlsConfig: tlsProfile{UTLSProfile: "Chrome_119"}}
+	go func() {
+		conn, err := proxyLn.Accept()
+		if err != nil {
+			proxyErr <- err
+			return
+		}
+		proxyErr <- proxyServer.serveHTTP2Replay(conn, upstreamConn)
+	}()
+
+	transport := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+			dialer := net.Dialer{}
+			return dialer.DialContext(ctx, "tcp", proxyLn.Addr().String())
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			path := fmt.Sprintf("/asset-%d", i)
+			req, err := http.NewRequest(http.MethodGet, "http://example.com"+path, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/119.0.0.0")
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if string(body) != path {
+				errCh <- fmt.Errorf("body = %q, want %q", string(body), path)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	transport.CloseIdleConnections()
+	select {
+	case err := <-originErr:
+		if err != nil {
+			t.Fatalf("origin returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin did not finish")
+	}
+	select {
+	case err := <-proxyErr:
+		if err != nil {
+			t.Fatalf("proxy returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy did not finish")
+	}
+}
+
+func TestFallbackRoundTripHTTP1ReturnsOriginResponse(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+			return
+		}
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		if string(body) != "payload" {
+			t.Errorf("body = %q, want payload", string(body))
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "fallback-ok")
+	}))
+	defer origin.Close()
+
+	req, err := http.NewRequest(http.MethodPost, origin.URL+"/fallback?q=1", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/119.0.0.0")
+
+	server := proxyServer{tlsConfig: tlsProfile{UTLSProfile: "Chrome_119"}}
+	resp, err := server.fallbackRoundTripHTTP1(req, []byte("payload"))
+	if err != nil {
+		t.Fatalf("fallbackRoundTripHTTP1 returned error: %v", err)
+	}
+	defer resp.Body.Close()
+
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	if string(got) != "fallback-ok" {
+		t.Fatalf("response body = %q, want fallback-ok", string(got))
+	}
+}
+
+func TestShouldRetryHTTP2ReplayOnlyForSafeConnectionFailures(t *testing.T) {
+	connectionErr := fmt.Errorf("upstream goaway: last_stream=1 code=PROTOCOL_ERROR")
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+		req := httptest.NewRequest(method, "https://example.com/path", nil)
+		if !shouldRetryHTTP2Replay(req, connectionErr) {
+			t.Fatalf("%s connection failure should be retried once", method)
+		}
+	}
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		req := httptest.NewRequest(method, "https://example.com/path", nil)
+		if shouldRetryHTTP2Replay(req, connectionErr) {
+			t.Fatalf("%s connection failure must not be replayed automatically", method)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "https://example.com/path", nil)
+	if shouldRetryHTTP2Replay(req, fmt.Errorf("invalid upstream HTTP/2 status")) {
+		t.Fatal("non-connection replay error should not trigger reconnect retry")
+	}
+	if shouldRetryHTTP2Replay(nil, connectionErr) {
+		t.Fatal("nil request should not trigger reconnect retry")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledReq := req.WithContext(ctx)
+	if shouldRetryHTTP2Replay(canceledReq, connectionErr) {
+		t.Fatal("canceled request should not trigger reconnect retry")
+	}
+	if !isHTTPRequestCanceled(canceledReq, connectionErr) {
+		t.Fatal("canceled request context should be classified as canceled")
+	}
+	if !isHTTPRequestCanceled(req, context.Canceled) {
+		t.Fatal("context.Canceled error should be classified as canceled")
+	}
+}
+
+func TestHTTP2ReplaySessionRetriesSafeRequestOnFreshConnection(t *testing.T) {
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("origin protocol = %s, want HTTP/2", r.Proto)
+		}
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %s, want GET", r.Method)
+		}
+		if r.URL.Path != "/retry" {
+			t.Errorf("path = %s, want /retry", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "retry-ok")
+	}))
+	origin.EnableHTTP2 = true
+	origin.StartTLS()
+	defer origin.Close()
+
+	initialClientConn, initialServerConn := net.Pipe()
+	firstErr := make(chan error, 1)
+	go func() {
+		firstErr <- serveHTTP2GoAwayAfterRequest(initialServerConn)
+	}()
+
+	profile := resolveHTTP2Profile(tlsProfile{UTLSProfile: "Chrome_119"})
+	client, err := newHTTP2ReplayClient(initialClientConn, profile)
+	if err != nil {
+		t.Fatalf("newHTTP2ReplayClient returned error: %v", err)
+	}
+	session := &http2ReplaySession{
+		proxy:   &proxyServer{tlsConfig: tlsProfile{UTLSProfile: "Chrome_119"}},
+		profile: profile,
+		client:  client,
+	}
+	defer session.Close()
+
+	req, err := http.NewRequest(http.MethodGet, origin.URL+"/retry", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, retried, err := session.RoundTripWithBody(req, nil)
+	if err != nil {
+		t.Fatalf("RoundTripWithBody returned error: %v", err)
+	}
+	defer resp.Body.Close()
+	if !retried {
+		t.Fatal("RoundTripWithBody retried = false, want true")
+	}
+
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	if string(got) != "retry-ok" {
+		t.Fatalf("response body = %q, want retry-ok", string(got))
+	}
+	if err := waitForServer(firstErr); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -391,6 +871,260 @@ func serveHTTPConnectOnce(ln net.Listener, target, username, password string) er
 		return fmt.Errorf("write tunnel payload: %w", err)
 	}
 	return nil
+}
+
+func assertHTTP2ReplayFrames(conn net.Conn) error {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(conn, preface); err != nil {
+		return fmt.Errorf("read client preface: %w", err)
+	}
+	if string(preface) != http2.ClientPreface {
+		return fmt.Errorf("client preface = %q, want HTTP/2 client preface", string(preface))
+	}
+
+	framer := http2.NewFramer(conn, conn)
+	framer.ReadMetaHeaders = hpack.NewDecoder(1<<20, nil)
+
+	settingsFrame, err := readNextFrameOfType[*http2.SettingsFrame](framer)
+	if err != nil {
+		return err
+	}
+	if settingsFrame.IsAck() {
+		return fmt.Errorf("first settings frame is ACK")
+	}
+	wantSettings := []http2.Setting{
+		{ID: http2.SettingHeaderTableSize, Val: 65536},
+		{ID: http2.SettingEnablePush, Val: 0},
+		{ID: http2.SettingMaxConcurrentStreams, Val: 1000},
+		{ID: http2.SettingInitialWindowSize, Val: 6291456},
+		{ID: http2.SettingMaxHeaderListSize, Val: 262144},
+	}
+	gotSettings := make([]http2.Setting, 0, settingsFrame.NumSettings())
+	for i := 0; i < settingsFrame.NumSettings(); i++ {
+		gotSettings = append(gotSettings, settingsFrame.Setting(i))
+	}
+	if !reflect.DeepEqual(gotSettings, wantSettings) {
+		return fmt.Errorf("settings = %#v, want %#v", gotSettings, wantSettings)
+	}
+
+	windowUpdate, err := readNextFrameOfType[*http2.WindowUpdateFrame](framer)
+	if err != nil {
+		return err
+	}
+	if windowUpdate.StreamID != 0 || windowUpdate.Increment != 15663105 {
+		return fmt.Errorf("connection WINDOW_UPDATE = stream %d increment %d, want stream 0 increment 15663105",
+			windowUpdate.StreamID, windowUpdate.Increment)
+	}
+
+	headersFrame, err := readNextFrameOfType[*http2.MetaHeadersFrame](framer)
+	if err != nil {
+		return err
+	}
+	wantHeaderPrefix := []hpack.HeaderField{
+		{Name: ":method", Value: "GET"},
+		{Name: ":authority", Value: "example.com"},
+		{Name: ":scheme", Value: "https"},
+		{Name: ":path", Value: "/path?q=1"},
+		{Name: "user-agent", Value: "Mozilla/5.0 Chrome/119.0.0.0"},
+		{Name: "accept", Value: "text/html"},
+	}
+	if len(headersFrame.Fields) < len(wantHeaderPrefix) {
+		return fmt.Errorf("headers = %#v, want at least %d fields", headersFrame.Fields, len(wantHeaderPrefix))
+	}
+	for i, want := range wantHeaderPrefix {
+		got := headersFrame.Fields[i]
+		if got.Name != want.Name || got.Value != want.Value {
+			return fmt.Errorf("header[%d] = %s: %q, want %s: %q", i, got.Name, got.Value, want.Name, want.Value)
+		}
+	}
+
+	var responseBlock bytes.Buffer
+	encoder := hpack.NewEncoder(&responseBlock)
+	if err := encoder.WriteField(hpack.HeaderField{Name: ":status", Value: "200"}); err != nil {
+		return fmt.Errorf("encode status: %w", err)
+	}
+	if err := encoder.WriteField(hpack.HeaderField{Name: "content-type", Value: "text/plain"}); err != nil {
+		return fmt.Errorf("encode content-type: %w", err)
+	}
+	if err := framer.WriteHeaders(http2.HeadersFrameParam{
+		StreamID:      headersFrame.StreamID,
+		EndHeaders:    true,
+		BlockFragment: responseBlock.Bytes(),
+	}); err != nil {
+		return fmt.Errorf("write response headers: %w", err)
+	}
+	if err := framer.WriteData(headersFrame.StreamID, true, []byte("ok")); err != nil {
+		return fmt.Errorf("write response body: %w", err)
+	}
+	if _, err := readNextFrameOfType[*http2.WindowUpdateFrame](framer); err != nil {
+		return fmt.Errorf("read connection WINDOW_UPDATE: %w", err)
+	}
+	return nil
+}
+
+func serveHTTP2OriginOnce(ln net.Listener, responseSize int) error {
+	conn, err := ln.Accept()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(conn, preface); err != nil {
+		return fmt.Errorf("read client preface: %w", err)
+	}
+	if string(preface) != http2.ClientPreface {
+		return fmt.Errorf("client preface = %q, want HTTP/2 client preface", string(preface))
+	}
+
+	framer := http2.NewFramer(conn, conn)
+	framer.ReadMetaHeaders = hpack.NewDecoder(1<<20, nil)
+
+	settingsFrame, err := readNextFrameOfType[*http2.SettingsFrame](framer)
+	if err != nil {
+		return err
+	}
+	if settingsFrame.IsAck() {
+		return fmt.Errorf("first origin settings frame is ACK")
+	}
+
+	if err := framer.WriteSettings(
+		http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: 1000},
+		http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6291456},
+	); err != nil {
+		return fmt.Errorf("write server settings: %w", err)
+	}
+
+	headersFrame, err := readNextFrameOfType[*http2.MetaHeadersFrame](framer)
+	if err != nil {
+		return err
+	}
+	wantPseudo := []hpack.HeaderField{
+		{Name: ":method", Value: "GET"},
+		{Name: ":authority", Value: "example.com"},
+		{Name: ":path", Value: "/end-to-end?x=1"},
+	}
+	for _, want := range wantPseudo {
+		if got := findHeaderField(headersFrame.Fields, want.Name); got != want.Value {
+			return fmt.Errorf("%s = %q, want %q", want.Name, got, want.Value)
+		}
+	}
+
+	var responseBlock bytes.Buffer
+	encoder := hpack.NewEncoder(&responseBlock)
+	if err := encoder.WriteField(hpack.HeaderField{Name: ":status", Value: "200"}); err != nil {
+		return fmt.Errorf("encode status: %w", err)
+	}
+	if err := encoder.WriteField(hpack.HeaderField{Name: "content-type", Value: "text/plain"}); err != nil {
+		return fmt.Errorf("encode content-type: %w", err)
+	}
+	if err := framer.WriteHeaders(http2.HeadersFrameParam{
+		StreamID:      headersFrame.StreamID,
+		EndHeaders:    true,
+		BlockFragment: responseBlock.Bytes(),
+	}); err != nil {
+		return fmt.Errorf("write response headers: %w", err)
+	}
+
+	remaining := responseSize
+	written := 0
+	chunk := bytes.Repeat([]byte("x"), defaultHTTP2MaxFrameSize)
+	for remaining > 0 {
+		n := len(chunk)
+		if remaining < n {
+			n = remaining
+		}
+		remaining -= n
+		written += n
+		if err := framer.WriteData(headersFrame.StreamID, remaining == 0, chunk[:n]); err != nil {
+			return fmt.Errorf("write response data: %w", err)
+		}
+	}
+	finalFrameSize := written % defaultHTTP2MaxFrameSize
+	if finalFrameSize == 0 && written > 0 {
+		finalFrameSize = defaultHTTP2MaxFrameSize
+	}
+	expectedStreamAcknowledged := written - finalFrameSize
+	acknowledged := 0
+	for acknowledged < expectedStreamAcknowledged {
+		frame, err := readNextFrameOfType[*http2.WindowUpdateFrame](framer)
+		if err != nil {
+			return fmt.Errorf("read response WINDOW_UPDATE: %w", err)
+		}
+		if frame.StreamID == headersFrame.StreamID {
+			acknowledged += int(frame.Increment)
+		}
+	}
+	return nil
+}
+
+func serveHTTP2GoAwayAfterRequest(conn net.Conn) error {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(conn, preface); err != nil {
+		return fmt.Errorf("read client preface: %w", err)
+	}
+	if string(preface) != http2.ClientPreface {
+		return fmt.Errorf("client preface = %q, want HTTP/2 client preface", string(preface))
+	}
+
+	framer := http2.NewFramer(conn, conn)
+	framer.ReadMetaHeaders = hpack.NewDecoder(1<<20, nil)
+
+	settingsFrame, err := readNextFrameOfType[*http2.SettingsFrame](framer)
+	if err != nil {
+		return err
+	}
+	if settingsFrame.IsAck() {
+		return fmt.Errorf("first GOAWAY test settings frame is ACK")
+	}
+
+	headersFrame, err := readNextFrameOfType[*http2.MetaHeadersFrame](framer)
+	if err != nil {
+		return err
+	}
+	if got := findHeaderField(headersFrame.Fields, ":method"); got != http.MethodGet {
+		return fmt.Errorf(":method = %q, want GET", got)
+	}
+
+	if err := framer.WriteGoAway(headersFrame.StreamID, http2.ErrCodeProtocol, []byte("retry")); err != nil {
+		return fmt.Errorf("write GOAWAY: %w", err)
+	}
+	return nil
+}
+
+func findHeaderField(fields []hpack.HeaderField, name string) string {
+	for _, field := range fields {
+		if field.Name == name {
+			return field.Value
+		}
+	}
+	return ""
+}
+
+func readNextFrameOfType[T http2.Frame](framer *http2.Framer) (T, error) {
+	var zero T
+	for {
+		frame, err := framer.ReadFrame()
+		if err != nil {
+			return zero, err
+		}
+		switch f := frame.(type) {
+		case *http2.SettingsFrame:
+			if f.IsAck() {
+				continue
+			}
+		}
+		if typed, ok := frame.(T); ok {
+			return typed, nil
+		}
+	}
 }
 
 func startSocks5Server(t *testing.T, requireAuth bool, validate func(socks5Request) error) (upstreamProxyConfig, <-chan error) {

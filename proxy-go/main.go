@@ -48,8 +48,14 @@ type upstreamProxyConfig struct {
 }
 
 type http2Fingerprint struct {
-	SettingsFrame     map[string]uint32 `json:"settings_frame"`
-	PseudoHeaderOrder []string          `json:"pseudo_header_order"`
+	Mode                   string            `json:"mode"`
+	Profile                string            `json:"profile"`
+	Settings               map[string]uint32 `json:"settings"`
+	SettingsOrder          []string          `json:"settings_order"`
+	SettingsFrame          map[string]uint32 `json:"settings_frame"`
+	PseudoHeaderOrder      []string          `json:"pseudo_header_order"`
+	HeaderOrder            []string          `json:"header_order"`
+	ConnectionWindowUpdate uint32            `json:"connection_window_update"`
 }
 
 func main() {
@@ -57,11 +63,22 @@ func main() {
 	listenAddr := flag.String("listen", "", "proxy listen address, example :8080")
 	flag.Parse()
 
+	appDir := appDirFromConfigPath(*configPath)
+	if diagnosticPath, err := initDiagnostics(appDir); err != nil {
+		log.Printf("diagnostics disabled: %v", err)
+	} else {
+		defer closeDiagnostics()
+		log.Printf("proxy diagnostics log: %s", diagnosticPath)
+	}
+	writeDiagnosticEvent("info", "proxy", "start", "", "", fmt.Sprintf("config=%s", *configPath), nil)
+
 	cfg, err := loadProfile(*configPath)
 	if err != nil {
+		writeDiagnosticEvent("error", "proxy", "config_load_failure", "", "", *configPath, err)
 		log.Fatalf("load config failed: %v", err)
 	}
 	if !cfg.TLS.EnableMITM {
+		writeDiagnosticEvent("error", "proxy", "mitm_disabled", "", "", *configPath, nil)
 		log.Fatalf("tls.enable_mitm is false; proxy not started")
 	}
 
@@ -78,6 +95,7 @@ func main() {
 	certManager := NewCertManager()
 	// 预先生成RootCA
 	if _, err := GetRootCA(); err != nil {
+		writeDiagnosticEvent("error", "certificate", "root_ca_failure", "", "", "", err)
 		log.Fatalf("生成RootCA失败: %v", err)
 	}
 
@@ -87,14 +105,17 @@ func main() {
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
+		writeDiagnosticEvent("error", "proxy", "listen_failure", "", "", addr, err)
 		log.Fatalf("listen failed: %v", err)
 	}
 	defer listener.Close()
 	log.Printf("proxy server listening on %s (config=%s)", addr, *configPath)
+	writeDiagnosticEvent("info", "proxy", "listen", "", "", addr, nil)
 
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			writeDiagnosticEvent("warn", "proxy", "accept_failure", "", "", "", err)
 			continue
 		}
 		go server.handleConnection(conn)
@@ -156,17 +177,22 @@ func (p *proxyServer) handleConnect(clientConn net.Conn, req *http.Request) {
 	// 1. 先与目标服务器握手（使用uTLS指纹），获取ALPN协议
 	log.Printf("开始MITM代理 %s -> %s", clientConn.RemoteAddr(), host)
 
+	writeDiagnosticEvent("info", "proxy", "connect_start", host, "", clientConn.RemoteAddr().String(), nil)
+
 	upstreamConn, alpnProtocols, err := p.dialWithFingerprint(host, serverName)
 	if err != nil {
 		log.Printf("连接到目标服务器失败: %v", err)
+		writeDiagnosticEvent("error", "upstream", "connect_failure", host, "", "", err)
 		clientConn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		return
 	}
 	defer upstreamConn.Close()
+	writeDiagnosticEvent("info", "upstream", "connect_success", host, "", "alpn="+strings.Join(alpnProtocols, ","), nil)
 	log.Printf("成功连接到目标服务器: %s, ALPN协议: %v", host, alpnProtocols)
 
 	// 2. 告诉浏览器连接已建立
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+		writeDiagnosticEvent("error", "target", "connect_response_failure", host, "", "", err)
 		log.Printf("向客户端发送200响应失败: %v", err)
 		return
 	}
@@ -174,6 +200,7 @@ func (p *proxyServer) handleConnect(clientConn net.Conn, req *http.Request) {
 	// 3. 预先为serverName生成证书（直接使用CONNECT请求中的host，不依赖SNI）
 	cert, err := p.certManager.GetCertificate(serverName)
 	if err != nil {
+		writeDiagnosticEvent("error", "certificate", "issue_failure", host, "", "", err)
 		log.Printf("生成证书失败: %v", err)
 		return
 	}
@@ -188,15 +215,31 @@ func (p *proxyServer) handleConnect(clientConn net.Conn, req *http.Request) {
 	// 将原始连接升级为TLS连接（面对浏览器）
 	mitmConn := tls.Server(clientConn, tlsConfig)
 	if err := mitmConn.Handshake(); err != nil {
+		writeDiagnosticEvent("error", "tls", "browser_handshake_failure", host, "", "", err)
 		log.Printf("与浏览器TLS握手失败: %v", err)
 		return
 	}
 	log.Printf("与浏览器TLS握手成功，目标: %s, 协商协议: %s",
 		serverName, mitmConn.ConnectionState().NegotiatedProtocol)
 
+	writeDiagnosticEvent("info", "tls", "browser_handshake_success", host, "", "protocol="+mitmConn.ConnectionState().NegotiatedProtocol, nil)
+
+	if mitmConn.ConnectionState().NegotiatedProtocol == "h2" && p.http2ReplayEnabled() {
+		log.Printf("HTTP/2 replay enabled for %s", host)
+		writeDiagnosticEvent("info", "http2_replay", "connection_start", host, "", "", nil)
+		if err := p.serveHTTP2Replay(mitmConn, upstreamConn); err != nil && err != io.EOF {
+			log.Printf("HTTP/2 replay error: %v", err)
+			writeDiagnosticEvent("error", "http2_replay", "connection_failure", host, "", "", err)
+		}
+		log.Printf("MITM代理连接关闭: %s", host)
+		return
+	}
+
 	// 4. 双向转发数据，使用改进的goForward函数避免协程泄漏
 	log.Printf("开始数据转发: 浏览器 <--> 目标服务器")
+	writeDiagnosticEvent("info", "proxy", "tcp_forward_start", host, "", "protocol="+mitmConn.ConnectionState().NegotiatedProtocol, nil)
 	if err := goForward(mitmConn, upstreamConn); err != nil && err != io.EOF {
+		writeDiagnosticEvent("error", "target", "tunnel_failure", host, "", "", err)
 		log.Printf("数据转发错误: %v", err)
 	}
 	log.Printf("MITM代理连接关闭: %s", host)
@@ -204,6 +247,10 @@ func (p *proxyServer) handleConnect(clientConn net.Conn, req *http.Request) {
 
 // dialWithFingerprint 使用uTLS指纹连接到目标服务器，返回连接和协商的ALPN协议
 func (p *proxyServer) dialWithFingerprint(addr string, serverName string) (net.Conn, []string, error) {
+	return p.dialWithFingerprintALPN(addr, serverName, []string{"h2", "http/1.1"})
+}
+
+func (p *proxyServer) dialWithFingerprintALPN(addr string, serverName string, nextProtos []string) (net.Conn, []string, error) {
 	rawConn, err := p.dialTarget(addr)
 	if err != nil {
 		return nil, nil, err
@@ -219,12 +266,12 @@ func (p *proxyServer) dialWithFingerprint(addr string, serverName string) (net.C
 	utlsConfig := &utls.Config{
 		ServerName:         serverName,
 		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2", "http/1.1"},
+		NextProtos:         nextProtos,
 	}
 
 	utlsConn := utls.UClient(rawConn, utlsConfig, clientHelloProfile.id)
 	if clientHelloProfile.customSpec != nil {
-		spec, err := clientHelloProfile.customSpec()
+		spec, err := clientHelloProfile.customSpec(nextProtos)
 		if err != nil {
 			_ = rawConn.Close()
 			return nil, nil, err
@@ -242,14 +289,22 @@ func (p *proxyServer) dialWithFingerprint(addr string, serverName string) (net.C
 
 	// 获取协商的ALPN协议
 	alpnProtocols := []string{}
-	if state := utlsConn.ConnectionState(); state.NegotiatedProtocol != "" {
-		alpnProtocols = []string{state.NegotiatedProtocol}
-	} else {
-		// 如果没有明确的协议，默认返回支持的协议列表
-		alpnProtocols = []string{"h2", "http/1.1"}
-	}
+	alpnProtocols = browserALPNProtocols(utlsConn.ConnectionState().NegotiatedProtocol)
 
 	return utlsConn, alpnProtocols, nil
+}
+
+func (p *proxyServer) http2ReplayEnabled() bool {
+	mode := strings.ToLower(strings.TrimSpace(p.tlsConfig.HTTP2Profile.Mode))
+	return mode == "" || mode == "auto" || mode == "replay" || mode == "enabled"
+}
+
+func browserALPNProtocols(negotiated string) []string {
+	negotiated = strings.TrimSpace(negotiated)
+	if negotiated == "h2" || negotiated == "http/1.1" {
+		return []string{negotiated}
+	}
+	return []string{"http/1.1"}
 }
 
 func (p *proxyServer) dialTarget(addr string) (net.Conn, error) {
@@ -271,7 +326,7 @@ func (p *proxyServer) dialTarget(addr string) (net.Conn, error) {
 
 type clientHelloProfile struct {
 	id         utls.ClientHelloID
-	customSpec func() (utls.ClientHelloSpec, error)
+	customSpec func([]string) (utls.ClientHelloSpec, error)
 }
 
 func clientHelloIDFromProfile(profile string) (utls.ClientHelloID, error) {
@@ -292,7 +347,7 @@ func clientHelloProfileFromProfile(profile string) (clientHelloProfile, error) {
 	case "chrome_118":
 		return clientHelloProfile{id: utls.HelloChrome_120}, nil
 	case "chrome_119":
-		return clientHelloProfile{id: utls.HelloCustom, customSpec: chrome119ClientHelloSpec}, nil
+		return clientHelloProfile{id: utls.HelloCustom, customSpec: chrome119ClientHelloSpecWithALPN}, nil
 	case "chrome_120":
 		return clientHelloProfile{id: utls.HelloChrome_120}, nil
 	case "chrome_131":
@@ -317,6 +372,63 @@ func clientHelloProfileFromProfile(profile string) (clientHelloProfile, error) {
 }
 
 func chrome119ClientHelloSpec() (utls.ClientHelloSpec, error) {
+	return chrome119ClientHelloSpecWithALPN([]string{"h2", "http/1.1"})
+}
+
+func chrome119ClientHelloSpecWithALPN(alpnProtocols []string) (utls.ClientHelloSpec, error) {
+	if len(alpnProtocols) == 0 {
+		alpnProtocols = []string{"h2", "http/1.1"}
+	}
+	extensions := []utls.TLSExtension{
+		&utls.UtlsGREASEExtension{},
+		&utls.SNIExtension{},
+		&utls.ExtendedMasterSecretExtension{},
+		&utls.RenegotiationInfoExtension{Renegotiation: utls.RenegotiateOnceAsClient},
+		&utls.SupportedCurvesExtension{Curves: []utls.CurveID{
+			utls.GREASE_PLACEHOLDER,
+			utls.X25519Kyber768Draft00,
+			utls.X25519,
+			utls.CurveP256,
+			utls.CurveP384,
+		}},
+		&utls.SupportedPointsExtension{SupportedPoints: []byte{0x00}},
+		&utls.SessionTicketExtension{},
+		&utls.ALPNExtension{AlpnProtocols: alpnProtocols},
+		&utls.StatusRequestExtension{},
+		&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
+			utls.ECDSAWithP256AndSHA256,
+			utls.PSSWithSHA256,
+			utls.PKCS1WithSHA256,
+			utls.ECDSAWithP384AndSHA384,
+			utls.PSSWithSHA384,
+			utls.PKCS1WithSHA384,
+			utls.PSSWithSHA512,
+			utls.PKCS1WithSHA512,
+		}},
+		&utls.SCTExtension{},
+		&utls.KeyShareExtension{KeyShares: []utls.KeyShare{
+			{Group: utls.CurveID(utls.GREASE_PLACEHOLDER), Data: []byte{0}},
+			{Group: utls.X25519Kyber768Draft00},
+			{Group: utls.X25519},
+		}},
+		&utls.PSKKeyExchangeModesExtension{Modes: []uint8{utls.PskModeDHE}},
+		&utls.SupportedVersionsExtension{Versions: []uint16{
+			utls.GREASE_PLACEHOLDER,
+			utls.VersionTLS13,
+			utls.VersionTLS12,
+		}},
+		&utls.UtlsCompressCertExtension{Algorithms: []utls.CertCompressionAlgo{
+			utls.CertCompressionBrotli,
+		}},
+	}
+	if stringSliceContains(alpnProtocols, "h2") {
+		extensions = append(extensions, &utls.ApplicationSettingsExtension{SupportedProtocols: []string{"h2"}})
+	}
+	extensions = append(extensions,
+		&utls.UtlsGREASEExtension{},
+		&utls.UtlsPaddingExtension{GetPaddingLen: utls.BoringPaddingStyle},
+	)
+
 	return utls.ClientHelloSpec{
 		CipherSuites: []uint16{
 			utls.GREASE_PLACEHOLDER,
@@ -337,52 +449,17 @@ func chrome119ClientHelloSpec() (utls.ClientHelloSpec, error) {
 			utls.TLS_RSA_WITH_AES_256_CBC_SHA,
 		},
 		CompressionMethods: []byte{0x00},
-		Extensions: utls.ShuffleChromeTLSExtensions([]utls.TLSExtension{
-			&utls.UtlsGREASEExtension{},
-			&utls.SNIExtension{},
-			&utls.ExtendedMasterSecretExtension{},
-			&utls.RenegotiationInfoExtension{Renegotiation: utls.RenegotiateOnceAsClient},
-			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{
-				utls.GREASE_PLACEHOLDER,
-				utls.X25519Kyber768Draft00,
-				utls.X25519,
-				utls.CurveP256,
-				utls.CurveP384,
-			}},
-			&utls.SupportedPointsExtension{SupportedPoints: []byte{0x00}},
-			&utls.SessionTicketExtension{},
-			&utls.ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
-			&utls.StatusRequestExtension{},
-			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
-				utls.ECDSAWithP256AndSHA256,
-				utls.PSSWithSHA256,
-				utls.PKCS1WithSHA256,
-				utls.ECDSAWithP384AndSHA384,
-				utls.PSSWithSHA384,
-				utls.PKCS1WithSHA384,
-				utls.PSSWithSHA512,
-				utls.PKCS1WithSHA512,
-			}},
-			&utls.SCTExtension{},
-			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{
-				{Group: utls.CurveID(utls.GREASE_PLACEHOLDER), Data: []byte{0}},
-				{Group: utls.X25519Kyber768Draft00},
-				{Group: utls.X25519},
-			}},
-			&utls.PSKKeyExchangeModesExtension{Modes: []uint8{utls.PskModeDHE}},
-			&utls.SupportedVersionsExtension{Versions: []uint16{
-				utls.GREASE_PLACEHOLDER,
-				utls.VersionTLS13,
-				utls.VersionTLS12,
-			}},
-			&utls.UtlsCompressCertExtension{Algorithms: []utls.CertCompressionAlgo{
-				utls.CertCompressionBrotli,
-			}},
-			&utls.ApplicationSettingsExtension{SupportedProtocols: []string{"h2"}},
-			&utls.UtlsGREASEExtension{},
-			&utls.UtlsPaddingExtension{GetPaddingLen: utls.BoringPaddingStyle},
-		}),
+		Extensions:         utls.ShuffleChromeTLSExtensions(extensions),
 	}, nil
+}
+
+func stringSliceContains(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func dialViaSocks5(cfg upstreamProxyConfig, targetAddr string, timeout time.Duration) (net.Conn, error) {

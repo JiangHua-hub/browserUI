@@ -43,4 +43,6 @@ or pass `RUYI_CHROME_SOURCE_DIR` to CMake.
 
 ## Current Limits
 
-The Go proxy parses `tls.http2_fingerprint`, but full HTTP/2 frame-level re-emission is not complete yet. Do not treat HTTP/2 SETTINGS, header order, WINDOW_UPDATE, priority behavior, or exact JA3/JA4 parity as fully verified.
+The Go proxy replays outbound HTTP/2 instead of byte-copying browser HTTP/2 frames when the upstream and browser side negotiate `h2`. It expands the active TLS/browser profile into a Chrome-style HTTP/2 profile and controls client preface, SETTINGS order, pseudo-header order, regular header order, and connection WINDOW_UPDATE. Set `tls.http2_fingerprint.mode = "disabled"` to temporarily fall back to the previous byte-forwarding behavior.
+
+Remaining protocol work: exact HPACK indexing parity, priority behavior, long-lived connection reuse tuning, and packet-capture JA3/JA4 validation against the target Chromium runtime.
