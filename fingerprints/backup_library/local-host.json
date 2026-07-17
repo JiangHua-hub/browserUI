@@ -1,0 +1,83 @@
+﻿{
+    "post":  "Ruyi Education bilibili: https://space.bilibili.com/172381477",
+    "portScan":  {
+                     "enable":  "no"
+                 },
+    "canvas":  {
+                   "noise":  2.0
+               },
+    "webrtc":  {
+                   "enable":  "no",
+                   "public":  "111.199.71.151",
+                   "private":  "172.22.0.1"
+               },
+    "position":  {
+                     "longitude":  114.92,
+                     "latitude":  22.17,
+                     "altitude":  100.0,
+                     "accuracy":  10.0
+                 },
+    "webgl":  {
+                  "vendor":  "Google Inc. (Intel)",
+                  "renderer":  "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+              },
+    "gpu":  {
+                "device":  "PCI\\VEN_10DE\u0026DEV_28A0\u0026SUBSYS_01771558\u0026REV_A1\\4\u0026114BA81\u00260\u00260008",
+                "description":  "NVIDIA GeForce RTX 4060 Laptop GPU"
+            },
+    "webaudio":  16.394836,
+    "clientrect":  {
+                       "x":  11.633,
+                       "y":  18.411
+                   },
+    "screen":  {
+                   "width":  1707,
+                   "height":  960,
+                   "colorDepth":  24,
+                   "availWidth":  1707,
+                   "availHeight":  912
+               },
+    "mobile":  {
+                   "touchsupport":  0
+               },
+    "hardware":  {
+                     "concurrency":  12,
+                     "memory":  8
+                 },
+    "clientHint":  {
+                       "platform":  "Windows",
+                       "navigator.platform":  "Win32",
+                       "platform_version":  "15.0.0",
+                       "ua_full_version":  "119.0.6045.123",
+                       "mobile":  false,
+                       "architecture":  "x86",
+                       "bitness":  "64"
+                   },
+    "languages":  {
+                      "js":  "zh-CN,zh",
+                      "http":  "zh-CN,zh;q=0.9"
+                  },
+    "software":  {
+                     "cookie":  "yes",
+                     "java":  "no",
+                     "dnt":  "no"
+                 },
+    "font":  {
+                 "removefont":  "Segoe UI,Tahoma"
+             },
+    "tls":  {
+                "enable_mitm":  true,
+                "mitm_listen_port":  49152,
+                "utls_profile":  "Chrome_118",
+                "upstream_proxy":  {
+                                       "protocol":  "socks5",
+                                       "host":  "127.0.0.1",
+                                       "port":  10808,
+                                       "username":  "",
+                                       "password":  ""
+                                   },
+                "http2_fingerprint":  {
+
+                                      }
+            }
+}

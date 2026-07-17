@@ -1,0 +1,176 @@
+{
+  "US": [
+    {
+      "lang": "en-US",
+      "languagesJs": "en-US,en",
+      "languagesHttp": "en-US,en;q=0.9",
+      "timeZone": "America/New_York",
+      "city": "New York",
+      "longitude": -74.006,
+      "latitude": 40.7128,
+      "accuracy": 120
+    },
+    {
+      "lang": "en-US",
+      "languagesJs": "en-US,en",
+      "languagesHttp": "en-US,en;q=0.9",
+      "timeZone": "America/Chicago",
+      "city": "Chicago",
+      "longitude": -87.6298,
+      "latitude": 41.8781,
+      "accuracy": 150
+    },
+    {
+      "lang": "en-US",
+      "languagesJs": "en-US,en",
+      "languagesHttp": "en-US,en;q=0.9",
+      "timeZone": "America/Los_Angeles",
+      "city": "Los Angeles",
+      "longitude": -118.2437,
+      "latitude": 34.0522,
+      "accuracy": 180
+    }
+  ],
+  "JP": [
+    {
+      "lang": "ja-JP",
+      "languagesJs": "ja-JP,ja,en-US,en",
+      "languagesHttp": "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7",
+      "timeZone": "Asia/Tokyo",
+      "city": "Tokyo",
+      "longitude": 139.6917,
+      "latitude": 35.6895,
+      "accuracy": 120
+    },
+    {
+      "lang": "ja-JP",
+      "languagesJs": "ja-JP,ja,en-US,en",
+      "languagesHttp": "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7",
+      "timeZone": "Asia/Tokyo",
+      "city": "Osaka",
+      "longitude": 135.5023,
+      "latitude": 34.6937,
+      "accuracy": 150
+    }
+  ],
+  "GB": [
+    {
+      "lang": "en-GB",
+      "languagesJs": "en-GB,en",
+      "languagesHttp": "en-GB,en;q=0.9",
+      "timeZone": "Europe/London",
+      "city": "London",
+      "longitude": -0.1276,
+      "latitude": 51.5072,
+      "accuracy": 120
+    },
+    {
+      "lang": "en-GB",
+      "languagesJs": "en-GB,en",
+      "languagesHttp": "en-GB,en;q=0.9",
+      "timeZone": "Europe/London",
+      "city": "Manchester",
+      "longitude": -2.2426,
+      "latitude": 53.4808,
+      "accuracy": 150
+    }
+  ],
+  "DE": [
+    {
+      "lang": "de-DE",
+      "languagesJs": "de-DE,de,en",
+      "languagesHttp": "de-DE,de;q=0.9,en;q=0.8",
+      "timeZone": "Europe/Berlin",
+      "city": "Berlin",
+      "longitude": 13.405,
+      "latitude": 52.52,
+      "accuracy": 120
+    },
+    {
+      "lang": "de-DE",
+      "languagesJs": "de-DE,de,en",
+      "languagesHttp": "de-DE,de;q=0.9,en;q=0.8",
+      "timeZone": "Europe/Berlin",
+      "city": "Frankfurt",
+      "longitude": 8.6821,
+      "latitude": 50.1109,
+      "accuracy": 150
+    }
+  ],
+  "FR": [
+    {
+      "lang": "fr-FR",
+      "languagesJs": "fr-FR,fr,en",
+      "languagesHttp": "fr-FR,fr;q=0.9,en;q=0.8",
+      "timeZone": "Europe/Paris",
+      "city": "Paris",
+      "longitude": 2.3522,
+      "latitude": 48.8566,
+      "accuracy": 120
+    },
+    {
+      "lang": "fr-FR",
+      "languagesJs": "fr-FR,fr,en",
+      "languagesHttp": "fr-FR,fr;q=0.9,en;q=0.8",
+      "timeZone": "Europe/Paris",
+      "city": "Lyon",
+      "longitude": 4.8357,
+      "latitude": 45.764,
+      "accuracy": 150
+    }
+  ],
+  "CA": [
+    {
+      "lang": "en-CA",
+      "languagesJs": "en-CA,en,fr-CA",
+      "languagesHttp": "en-CA,en;q=0.9,fr-CA;q=0.8",
+      "timeZone": "America/Toronto",
+      "city": "Toronto",
+      "longitude": -79.3832,
+      "latitude": 43.6532,
+      "accuracy": 150
+    },
+    {
+      "lang": "fr-CA",
+      "languagesJs": "fr-CA,fr,en-CA,en",
+      "languagesHttp": "fr-CA,fr;q=0.9,en-CA;q=0.8,en;q=0.7",
+      "timeZone": "America/Toronto",
+      "city": "Montreal",
+      "longitude": -73.5673,
+      "latitude": 45.5017,
+      "accuracy": 150
+    },
+    {
+      "lang": "en-CA",
+      "languagesJs": "en-CA,en,fr-CA",
+      "languagesHttp": "en-CA,en;q=0.9,fr-CA;q=0.8",
+      "timeZone": "America/Vancouver",
+      "city": "Vancouver",
+      "longitude": -123.1207,
+      "latitude": 49.2827,
+      "accuracy": 180
+    }
+  ],
+  "SG": [
+    {
+      "lang": "en-SG",
+      "languagesJs": "en-SG,en,zh-CN",
+      "languagesHttp": "en-SG,en;q=0.9,zh-CN;q=0.8",
+      "timeZone": "Asia/Singapore",
+      "city": "Singapore",
+      "longitude": 103.8198,
+      "latitude": 1.3521,
+      "accuracy": 120
+    },
+    {
+      "lang": "zh-SG",
+      "languagesJs": "zh-SG,zh-CN,en-SG,en",
+      "languagesHttp": "zh-SG,zh-CN;q=0.9,en-SG;q=0.8,en;q=0.7",
+      "timeZone": "Asia/Singapore",
+      "city": "Singapore",
+      "longitude": 103.8198,
+      "latitude": 1.3521,
+      "accuracy": 120
+    }
+  ]
+}

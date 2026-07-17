@@ -1,0 +1,13 @@
+﻿Template: D:\Go\test\configs\userFingerprint.json
+Output: D:\QT_programe\RuyiBroswerUI\fingerprints\local-host.json
+Chrome: D:\QT_programe\RuyiBroswerUI\RuyiBrowserUI-Installer\chrome\Chrome-bin\chrome.exe
+Collected at: 2026-07-16T10:25:39
+
+Notes:
+- webrtc.private uses the active local IPv4 address; modern browsers usually hide real WebRTC local IPs behind mDNS.
+- webrtc.public kept from template. Run with -FetchPublicIp to query it from an external service.
+- position kept from template. Run with -AskGeolocation and approve browser permission to collect it.
+- Detected common fonts: Arial, Calibri, Cambria, Consolas, Courier New, Georgia, Microsoft YaHei, Microsoft JhengHei, Segoe UI, SimHei, SimSun, Tahoma, Times New Roman, Verdana
+- canvas.noise is an injection parameter, not a directly collectable host fingerprint; kept from template.
+- font.removefont is policy data, not a full host font fingerprint; kept from template.
+- tls.* cannot be observed from browser JavaScript; kept from template.

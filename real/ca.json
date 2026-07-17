@@ -1,0 +1,83 @@
+﻿{
+    "canvas":  {
+                   "noise":  2.1
+               },
+    "clientHint":  {
+                       "architecture":  "x64",
+                       "bitness":  "64",
+                       "mobile":  "?0",
+                       "navigator.platform":  "Win32",
+                       "platform":  "Windows",
+                       "platform_version":  "13.0.0",
+                       "ua_full_version":  "118.0.2592.119"
+                   },
+    "clientrect":  {
+                       "x":  2,
+                       "y":  2
+                   },
+    "font":  {
+                 "removefont":  "Segoe UI,Tahoma"
+             },
+    "gpu":  {
+                "description":  "ruyi gpu",
+                "device":  "ruyi"
+            },
+    "hardware":  {
+                     "concurrency":  16,
+                     "memory":  8
+                 },
+    "languages":  {
+                      "http":  "en-CA,en;q=0.9,fr-CA;q=0.8",
+                      "js":  "en-CA,en,fr-CA"
+                  },
+    "mobile":  {
+                   "touchsupport":  3
+               },
+    "portScan":  {
+                     "enable":  "no"
+                 },
+    "position":  {
+                     "accuracy":  15,
+                     "altitude":  10,
+                     "latitude":  43.6532,
+                     "longitude":  -79.3832
+                 },
+    "post":  "Ruyi Education bilibili: https://space.bilibili.com/172381477",
+    "screen":  {
+                   "availHeight":  900,
+                   "availWidth":  900,
+                   "colorDepth":  9,
+                   "height":  2000,
+                   "width":  1000
+               },
+    "software":  {
+                     "cookie":  "yes",
+                     "dnt":  "no",
+                     "java":  "yes"
+                 },
+    "tls":  {
+                "enable_mitm":  true,
+                "http2_fingerprint":  {
+
+                                      },
+                "mitm_listen_port":  49152,
+                "upstream_proxy":  {
+                                       "host":  "127.0.0.1",
+                                       "password":  "",
+                                       "port":  10808,
+                                       "protocol":  "socks5",
+                                       "username":  ""
+                                   },
+                "utls_profile":  "Chrome_118"
+            },
+    "webaudio":  100,
+    "webgl":  {
+                  "renderer":  "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Laptop GPU (0x0000249C) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                  "vendor":  "Google Inc. (NVIDIA)"
+              },
+    "webrtc":  {
+                   "enable":  "no",
+                   "private":  "192.168.1.105",
+                   "public":  "51.222.96.101"
+               }
+}

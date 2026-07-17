@@ -1,0 +1,95 @@
+﻿{
+    "post":  "Ruyi backup fingerprint library",
+    "portScan":  {
+                     "enable":  "no"
+                 },
+    "canvas":  {
+                   "noise":  2.43
+               },
+    "webrtc":  {
+                   "enable":  "no",
+                   "public":  "203.0.113.228",
+                   "private":  "192.168.24.125"
+               },
+    "position":  {
+                     "longitude":  25.286763,
+                     "latitude":  54.661827,
+                     "altitude":  20.0,
+                     "accuracy":  25.0
+                 },
+    "webgl":  {
+                  "vendor":  "Google Inc. (Qualcomm)",
+                  "renderer":  "ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)"
+              },
+    "gpu":  {
+                "device":  "ruyi",
+                "description":  "ruyi gpu"
+            },
+    "webaudio":  100.04,
+    "clientrect":  {
+                       "x":  1.89,
+                       "y":  2.27
+                   },
+    "screen":  {
+                   "width":  393.0,
+                   "height":  873.0,
+                   "colorDepth":  24.0,
+                   "availWidth":  393.0,
+                   "availHeight":  873.0
+               },
+    "mobile":  {
+                   "touchsupport":  5.0
+               },
+    "hardware":  {
+                     "concurrency":  4.0,
+                     "memory":  12.0
+                 },
+    "clientHint":  {
+                       "platform":  "Android",
+                       "navigator.platform":  "Linux armv8l",
+                       "platform_version":  "",
+                       "ua_full_version":  "118.0.2592.119",
+                       "mobile":  "?1",
+                       "architecture":  "arm64",
+                       "bitness":  "64"
+                   },
+    "languages":  {
+                      "js":  "lt-LT,lt,en-US,en",
+                      "http":  "lt-LT,lt;q=0.9,en-US;q=0.8,en;q=0.7"
+                  },
+    "software":  {
+                     "cookie":  "yes",
+                     "java":  "yes",
+                     "dnt":  "no"
+                 },
+    "font":  {
+                 "removefont":  "Arial,Helvetica"
+             },
+    "tls":  {
+                "enable_mitm":  true,
+                "mitm_listen_port":  49152,
+                "utls_profile":  "Chrome_118",
+                "upstream_proxy":  {
+                                       "protocol":  "socks5",
+                                       "host":  "127.0.0.1",
+                                       "port":  10808,
+                                       "username":  "",
+                                       "password":  ""
+                                   },
+                "http2_fingerprint":  {
+                                          "settings_frame":  {
+                                                                 "HEADER_TABLE_SIZE":  65536,
+                                                                 "ENABLE_PUSH":  0,
+                                                                 "MAX_CONCURRENT_STREAMS":  1000,
+                                                                 "INITIAL_WINDOW_SIZE":  6291456,
+                                                                 "MAX_HEADER_LIST_SIZE":  262144
+                                                             },
+                                          "pseudo_header_order":  [
+                                                                      ":method",
+                                                                      ":authority",
+                                                                      ":scheme",
+                                                                      ":path"
+                                                                  ]
+                                      }
+            }
+}

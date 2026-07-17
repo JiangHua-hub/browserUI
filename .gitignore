@@ -1,0 +1,36 @@
+# Build outputs
+/build/
+/out/
+/dist/
+/cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.ninja
+.ninja_*
+*_autogen/
+
+# Local/runtime data
+/.codex/
+/.agents/
+/.vscode/
+/configs/
+/certs/
+/user_data/
+/chrome/
+/debug.log
+
+# Generated binaries and debug artifacts
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+
+# Go local artifacts
+/proxy-go/certs/
+/proxy-go/coverage.out
+/proxy-go/problem.txt
