@@ -4,11 +4,24 @@
 #include <QByteArray>
 #include <QString>
 
+#include <functional>
+
 class QProcess;
 
 class ProxyManager
 {
 public:
+    enum class StartupStage {
+        CheckingExisting,
+        ReusingExisting,
+        StoppingExisting,
+        StartingProcess,
+        WaitingForStarted,
+        WaitingForMitmPort,
+        Ready
+    };
+    using StartupStatusCallback = std::function<void(StartupStage)>;
+
     ProxyManager();
     ~ProxyManager();
 
@@ -18,9 +31,11 @@ public:
     bool ensureRunning(const QString &appDir,
                        int mitmPort,
                        const QByteArray &configSignature,
-                       QString *errorMsg = nullptr);
+                       QString *errorMsg = nullptr,
+                       const StartupStatusCallback &statusCallback = {});
     void stop(int timeoutMs = 3000);
     bool isRunning() const;
+    bool isManagingMitmPort(int mitmPort) const;
 
 private:
     bool waitForMitmPort(int mitmPort, int timeoutMs, QString *errorMsg);

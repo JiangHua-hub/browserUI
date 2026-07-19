@@ -19,6 +19,7 @@
 #include <QPushButton>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QStatusBar>
 #include <QSystemTrayIcon>
 #include <QMenu>
 #include <QAction>
@@ -29,14 +30,18 @@
 #include <QApplication>
 #include <QRegularExpression>
 #include <QCloseEvent>
+#include <QEventLoop>
 #include <QFile>
 #include <QInputDialog>
+#include <QHostAddress>
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QSaveFile>
+#include <QTemporaryFile>
+#include <QTcpServer>
 #include <QComboBox>
 #include <QDir>
 #include <QFileInfo>
@@ -97,6 +102,7 @@ MainWindow::MainWindow(QWidget *parent)
     root->addLayout(btnRow);
 
     setCentralWidget(central);
+    statusBar()->showMessage(tr("就绪"));
 
     connect(btnSave,    &QPushButton::clicked, this, &MainWindow::onSaveJson);
     connect(btnPreview, &QPushButton::clicked, this, &MainWindow::onPreview);
@@ -407,11 +413,32 @@ QWidget *MainWindow::buildDiagnosticsTab()
     m_proxyDiagnosticsSummary->setWordWrap(true);
     root->addWidget(m_proxyDiagnosticsSummary);
 
+    auto *filterRow = new QHBoxLayout;
+    m_proxyDiagnosticsHostFilter = new QLineEdit(w);
+    m_proxyDiagnosticsHostFilter->setPlaceholderText(tr("host"));
+    m_proxyDiagnosticsLevelFilter = new QComboBox(w);
+    m_proxyDiagnosticsLevelFilter->addItem(tr("全部等级"), QString());
+    m_proxyDiagnosticsLevelFilter->addItem("error", "error");
+    m_proxyDiagnosticsLevelFilter->addItem("warn", "warn");
+    m_proxyDiagnosticsLevelFilter->addItem("info", "info");
+    m_proxyDiagnosticsLevelFilter->addItem("debug", "debug");
+    m_proxyDiagnosticsTextFilter = new QLineEdit(w);
+    m_proxyDiagnosticsTextFilter->setPlaceholderText(tr("category / event / path / detail / error"));
+    m_proxyDiagnosticsFailureOnly = new QCheckBox(tr("只看失败"), w);
+    filterRow->addWidget(new QLabel(tr("过滤"), w));
+    filterRow->addWidget(m_proxyDiagnosticsHostFilter, 1);
+    filterRow->addWidget(m_proxyDiagnosticsLevelFilter);
+    filterRow->addWidget(m_proxyDiagnosticsTextFilter, 2);
+    filterRow->addWidget(m_proxyDiagnosticsFailureOnly);
+    root->addLayout(filterRow);
+
     auto *buttonRow = new QHBoxLayout;
     auto *btnRefresh = new QPushButton(tr("刷新诊断"), w);
     auto *btnOpenDir = new QPushButton(tr("打开日志目录"), w);
+    auto *btnClear = new QPushButton(tr("清空日志"), w);
     buttonRow->addWidget(btnRefresh);
     buttonRow->addWidget(btnOpenDir);
+    buttonRow->addWidget(btnClear);
     buttonRow->addStretch();
     root->addLayout(buttonRow);
 
@@ -421,10 +448,43 @@ QWidget *MainWindow::buildDiagnosticsTab()
     root->addWidget(m_proxyDiagnosticsBox, 1);
 
     connect(btnRefresh, &QPushButton::clicked, this, &MainWindow::onRefreshProxyDiagnostics);
+    connect(m_proxyDiagnosticsHostFilter, &QLineEdit::textChanged,
+            this, [this](const QString &) { refreshProxyDiagnostics(); });
+    connect(m_proxyDiagnosticsLevelFilter, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int) { refreshProxyDiagnostics(); });
+    connect(m_proxyDiagnosticsTextFilter, &QLineEdit::textChanged,
+            this, [this](const QString &) { refreshProxyDiagnostics(); });
+    connect(m_proxyDiagnosticsFailureOnly, &QCheckBox::toggled,
+            this, [this](bool) { refreshProxyDiagnostics(); });
     connect(btnOpenDir, &QPushButton::clicked, this, [this]() {
         const QString dirPath = QFileInfo(getProxyDiagnosticsPath()).absolutePath();
         QDir().mkpath(dirPath);
         QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath));
+    });
+    connect(btnClear, &QPushButton::clicked, this, [this]() {
+        const QString path = getProxyDiagnosticsPath();
+        if (!QFileInfo::exists(path)) {
+            refreshProxyDiagnostics();
+            return;
+        }
+
+        const auto choice = QMessageBox::question(
+            this,
+            tr("清空代理诊断日志"),
+            tr("清空当前日志文件？\n%1").arg(QDir::toNativeSeparators(path)),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (choice != QMessageBox::Yes)
+            return;
+
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            QMessageBox::warning(this, tr("清空失败"),
+                tr("无法清空诊断日志:\n%1").arg(file.errorString()));
+            return;
+        }
+        file.close();
+        refreshProxyDiagnostics();
     });
 
     refreshProxyDiagnostics();
@@ -442,6 +502,18 @@ void MainWindow::refreshProxyDiagnostics()
         return;
 
     const QString path = getProxyDiagnosticsPath();
+    const QString hostFilter = m_proxyDiagnosticsHostFilter
+        ? m_proxyDiagnosticsHostFilter->text().trimmed()
+        : QString();
+    const QString levelFilter = m_proxyDiagnosticsLevelFilter
+        ? m_proxyDiagnosticsLevelFilter->currentData().toString()
+        : QString();
+    const QString textFilter = m_proxyDiagnosticsTextFilter
+        ? m_proxyDiagnosticsTextFilter->text().trimmed()
+        : QString();
+    const bool failureOnly = m_proxyDiagnosticsFailureOnly
+                             && m_proxyDiagnosticsFailureOnly->isChecked();
+
     QFile file(path);
     if (!file.exists()) {
         m_proxyDiagnosticsSummary->setText(tr("诊断日志尚未生成。启动代理后会写入: %1")
@@ -457,7 +529,9 @@ void MainWindow::refreshProxyDiagnostics()
     }
 
     const QList<QByteArray> lines = file.readAll().split('\n');
+    const QFileInfo logInfo(path);
     int total = 0;
+    int visible = 0;
     int h2Success = 0;
     int h2Failure = 0;
     int h2Canceled = 0;
@@ -473,7 +547,80 @@ void MainWindow::refreshProxyDiagnostics()
     int targetFailure = 0;
 
     QStringList rendered;
+    QStringList recentErrorExplanations;
     const int maxVisibleEvents = 200;
+    const int maxRecentErrorExplanations = 5;
+    auto eventIsFailure = [](const QString &level,
+                             const QString &event,
+                             const QString &error,
+                             const QString &detail) {
+        const QString levelLower = level.toLower();
+        const QString eventLower = event.toLower();
+        const QString detailLower = detail.toLower();
+        return !error.trimmed().isEmpty()
+               || levelLower == "error"
+               || levelLower == "fatal"
+               || eventLower.contains("failure")
+               || eventLower.contains("failed")
+               || eventLower.contains("error")
+               || eventLower.contains("canceled")
+               || eventLower.contains("bad_gateway")
+               || detailLower.contains("bad gateway");
+    };
+    auto compactDiagnosticText = [](const QString &text) {
+        QString value = text.simplified();
+        if (value.size() > 160)
+            value = value.left(157) + "...";
+        return value;
+    };
+    auto explainDiagnosticEvent = [&](const QString &category,
+                                      const QString &event,
+                                      const QString &host,
+                                      const QString &requestPath,
+                                      const QString &detail,
+                                      const QString &error) {
+        const QString categoryLower = category.toLower();
+        const QString eventLower = event.toLower();
+        const QString combinedLower = QString("%1 %2").arg(error, detail).toLower();
+        const QString where = host.isEmpty()
+            ? QString()
+            : (requestPath.isEmpty()
+                ? tr(" [%1]").arg(host)
+                : tr(" [%1%2]").arg(host, requestPath));
+        const QString raw = compactDiagnosticText(error.isEmpty() ? detail : error);
+        QString advice;
+
+        if (categoryLower == "upstream") {
+            advice = tr("上游代理连接失败，优先检查代理地址、端口、认证信息和上游网络连通性。");
+        } else if (categoryLower == "tls") {
+            advice = tr("TLS 握手失败，可能是浏览器到本地 MITM、上游链路或目标站点 TLS 协商异常。");
+        } else if (categoryLower == "certificate") {
+            advice = tr("证书生成或加载失败，检查 RootCA、证书目录权限和目标域名证书签发流程。");
+        } else if (categoryLower == "http2_replay"
+                   && (eventLower == "request_retry_failure"
+                       || eventLower == "request_connection_failure")) {
+            advice = tr("HTTP/2 replay 重连或重试失败，建议观察同 host 是否频繁 GOAWAY/reset，并关注 fallback 是否升高。");
+        } else if (categoryLower == "http2_replay" && eventLower == "connection_failure") {
+            advice = tr("HTTP/2 上游连接建立失败，优先检查目标站点 H2 支持、上游代理质量和 TLS/ALPN 协商。");
+        } else if (categoryLower == "fallback" && eventLower == "request_failure") {
+            advice = tr("HTTP/1.1 fallback 也失败，通常说明上游代理或目标站点连接本身不可用。");
+        } else if (categoryLower == "target") {
+            advice = tr("目标站点或隧道转发失败，检查目标连接、响应复制和上游链路稳定性。");
+        } else if (categoryLower == "proxy" && eventLower == "listen_failure") {
+            advice = tr("本地代理监听失败，通常是 MITM 端口被占用或权限不足。");
+        } else if (categoryLower == "proxy" && eventLower == "config_load_failure") {
+            advice = tr("代理配置读取失败，检查活动指纹 JSON 是否存在且格式正确。");
+        } else if (combinedLower.contains("bad gateway")
+                   || eventLower.contains("bad_gateway")) {
+            advice = tr("请求最终返回 Bad Gateway，优先查看上游代理失败、H2 replay 失败和 fallback 事件。");
+        } else {
+            advice = tr("请求失败，结合原始事件名和错误文本继续排查。");
+        }
+
+        if (!raw.isEmpty())
+            advice += tr(" 原始错误: %1").arg(raw);
+        return tr("%1.%2%3: %4").arg(category, event, where, advice);
+    };
 
     for (const QByteArray &rawLine : lines) {
         const QByteArray line = rawLine.trimmed();
@@ -522,6 +669,31 @@ void MainWindow::refreshProxyDiagnostics()
         if (category == "target" && event.endsWith("_failure"))
             ++targetFailure;
 
+        const bool isFailure = eventIsFailure(level, event, error, detail);
+        if (isFailure) {
+            recentErrorExplanations << explainDiagnosticEvent(category, event, host,
+                                                              requestPath, detail, error);
+            if (recentErrorExplanations.size() > maxRecentErrorExplanations)
+                recentErrorExplanations.removeFirst();
+        }
+        if (!hostFilter.isEmpty()
+            && !host.contains(hostFilter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!levelFilter.isEmpty()
+            && level.compare(levelFilter, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        if (failureOnly && !isFailure)
+            continue;
+        if (!textFilter.isEmpty()) {
+            const QString searchable = QString("%1 %2 %3 %4 %5")
+                .arg(category, event, requestPath, detail, error);
+            if (!searchable.contains(textFilter, Qt::CaseInsensitive))
+                continue;
+        }
+
+        ++visible;
         QStringList parts;
         parts << QString("[%1]").arg(obj.value("time").toString());
         parts << QString("%1.%2").arg(category, event);
@@ -541,27 +713,49 @@ void MainWindow::refreshProxyDiagnostics()
             rendered.removeFirst();
     }
 
-    m_proxyDiagnosticsSummary->setText(
-        tr("日志: %1\n总事件 %2 | H2 成功 %3 | H2 失败 %4 | fallback 成功 %5 | fallback 失败 %6 | 上游失败 %7 | TLS 失败 %8 | 证书失败 %9 | 目标/隧道失败 %10")
-            .arg(QDir::toNativeSeparators(path))
-            .arg(total)
-            .arg(h2Success)
-            .arg(h2Failure)
-            .arg(fallbackSuccess)
-            .arg(fallbackFailure)
-            .arg(upstreamFailure)
-            .arg(tlsFailure)
-            .arg(certificateFailure)
-            .arg(targetFailure));
+    const double logSizeKb = static_cast<double>(logInfo.size()) / 1024.0;
+    const QString logSizeText = logInfo.size() < 1024 * 1024
+        ? tr("%1 KB").arg(logSizeKb, 0, 'f', 1)
+        : tr("%1 MB").arg(static_cast<double>(logInfo.size()) / 1024.0 / 1024.0, 0, 'f', 2);
+    const QString modifiedText = logInfo.lastModified().isValid()
+        ? logInfo.lastModified().toString("yyyy-MM-dd HH:mm:ss")
+        : tr("未知");
+    const int fallbackTotal = fallbackSuccess + fallbackFailure + fallbackCanceled;
+    const int successfulReplayOrFallback = h2Success + fallbackSuccess;
+    const double fallbackSuccessRatio = successfulReplayOrFallback > 0
+        ? (static_cast<double>(fallbackSuccess) * 100.0
+           / static_cast<double>(successfulReplayOrFallback))
+        : 0.0;
+    QString fallbackRatioText = successfulReplayOrFallback > 0
+        ? tr("%1%").arg(fallbackSuccessRatio, 0, 'f', 1)
+        : tr("暂无成功请求");
+    QStringList diagnosticHints;
+    if (successfulReplayOrFallback >= 10 && fallbackSuccessRatio >= 60.0) {
+        diagnosticHints << tr("提示: fallback 成功占比较高，当前访问较多已降级到 HTTP/1.1。建议检查上游网络质量、目标站点 H2 稳定性和最近 H2 replay 错误。");
+    } else if (successfulReplayOrFallback >= 10 && fallbackSuccessRatio >= 30.0) {
+        diagnosticHints << tr("注意: fallback 成功占比偏高。如果目标是保持 HTTP/2 指纹形态，建议重点查看同 host 的 H2 retry/failure 事件。");
+    } else if (fallbackTotal > 0 && successfulReplayOrFallback < 10) {
+        diagnosticHints << tr("提示: 已出现 fallback 事件，但样本较少，继续访问后再判断比例是否异常。");
+    }
+    if (fallbackFailure > 0) {
+        diagnosticHints << tr("提示: 存在 fallback 失败。若 HTTP/2 和 fallback 都失败，优先检查上游代理连通性和目标站点可达性。");
+    }
+    if (h2RetryFailure > 0) {
+        diagnosticHints << tr("提示: 存在 H2 retry 失败，可能与 GOAWAY/reset、长连接复用或上游代理稳定性有关。");
+    }
 
-    m_proxyDiagnosticsSummary->setText(
-        QString("Log: %1\nTotal %2 | H2 success %3 | H2 failure %4 | H2 canceled %5 | "
-                "H2 retry %6 | H2 retry success %7 | H2 retry failure %8 | "
-                "fallback success %9 | fallback failure %10 | fallback canceled %11 | "
-                "upstream failure %12 | TLS failure %13 | certificate failure %14 | "
-                "target/tunnel failure %15")
+    QString summaryText =
+        tr("日志: %1\n大小 %2 | 更新时间 %3 | 总事件 %4 | 当前显示 %5 | "
+           "fallback 成功占比 %6 | H2 成功 %7 | H2 失败 %8 | H2 取消 %9 | H2 retry %10 | "
+           "retry 成功 %11 | retry 失败 %12 | fallback 成功 %13 | "
+           "fallback 失败 %14 | fallback 取消 %15 | 上游失败 %16 | "
+           "TLS 失败 %17 | 证书失败 %18 | 目标/隧道失败 %19")
             .arg(QDir::toNativeSeparators(path))
+            .arg(logSizeText)
+            .arg(modifiedText)
             .arg(total)
+            .arg(visible)
+            .arg(fallbackRatioText)
             .arg(h2Success)
             .arg(h2Failure)
             .arg(h2Canceled)
@@ -574,12 +768,30 @@ void MainWindow::refreshProxyDiagnostics()
             .arg(upstreamFailure)
             .arg(tlsFailure)
             .arg(certificateFailure)
-            .arg(targetFailure));
+            .arg(targetFailure);
+    if (!diagnosticHints.isEmpty())
+        summaryText += "\n" + diagnosticHints.join('\n');
+    m_proxyDiagnosticsSummary->setText(
+        summaryText);
 
-    if (rendered.isEmpty())
+    QStringList diagnosticsBody;
+    if (!recentErrorExplanations.isEmpty()) {
+        diagnosticsBody << tr("最近错误解释:");
+        for (const QString &explanation : recentErrorExplanations)
+            diagnosticsBody << QString(" - %1").arg(explanation);
+        diagnosticsBody << QString();
+        diagnosticsBody << tr("事件列表:");
+    }
+
+    if (total == 0) {
         m_proxyDiagnosticsBox->setPlainText(tr("诊断日志存在，但没有可解析事件。"));
-    else
-        m_proxyDiagnosticsBox->setPlainText(rendered.join('\n'));
+    } else if (rendered.isEmpty()) {
+        diagnosticsBody << tr("没有符合当前过滤条件的诊断事件。");
+        m_proxyDiagnosticsBox->setPlainText(diagnosticsBody.join('\n'));
+    } else {
+        diagnosticsBody << rendered;
+        m_proxyDiagnosticsBox->setPlainText(diagnosticsBody.join('\n'));
+    }
 }
 // __APPEND_MARKER2__
 
@@ -636,6 +848,113 @@ void MainWindow::collectFromUi()
         if (m_manualTz && !m_manualTz->text().trimmed().isEmpty())
             m_launch.timeZone = m_manualTz->text().trimmed();
     }
+}
+
+bool MainWindow::validateLaunchInputs(QString *errorMsg) const
+{
+    auto fail = [errorMsg](const QString &message) {
+        if (errorMsg)
+            *errorMsg = message;
+        return false;
+    };
+
+    const QString chromePath = m_chromePathEdit
+        ? m_chromePathEdit->text().trimmed()
+        : QString();
+    if (chromePath.isEmpty())
+        return fail(tr("请先填写 chrome.exe 路径。"));
+
+    const QFileInfo chromeFi(chromePath);
+    if (!chromeFi.exists() || !chromeFi.isFile()) {
+        return fail(tr("Chrome 路径无效，找不到 chrome.exe:\n%1")
+            .arg(QDir::toNativeSeparators(chromePath)));
+    }
+
+    const QString userDataDir = m_userDataEdit
+        ? m_userDataEdit->text().trimmed()
+        : QString();
+    if (userDataDir.isEmpty())
+        return fail(tr("请先填写用户数据目录。"));
+
+    const QFileInfo userDataFi(userDataDir);
+    if (userDataFi.exists() && !userDataFi.isDir()) {
+        return fail(tr("用户数据目录无效，该路径不是目录:\n%1")
+            .arg(QDir::toNativeSeparators(userDataDir)));
+    }
+
+    QDir userData(userDataDir);
+    if (!userData.exists() && !QDir().mkpath(userDataDir)) {
+        return fail(tr("无法创建用户数据目录:\n%1")
+            .arg(QDir::toNativeSeparators(userDataDir)));
+    }
+
+    QTemporaryFile writeProbe(QDir(userDataDir).filePath(".ruyi-write-test-XXXXXX.tmp"));
+    writeProbe.setAutoRemove(true);
+    if (!writeProbe.open()) {
+        return fail(tr("用户数据目录不可写:\n%1\n\n错误: %2")
+            .arg(QDir::toNativeSeparators(userDataDir), writeProbe.errorString()));
+    }
+    writeProbe.close();
+
+    const bool upstreamChecked = m_upstreamProxyEnable
+                                 && m_upstreamProxyEnable->isChecked();
+    const QString upstreamHost = m_proxyHost
+        ? m_proxyHost->text().trimmed()
+        : QString();
+    const int upstreamPort = m_proxyPort ? m_proxyPort->value() : 0;
+
+    if (upstreamChecked) {
+        const QString protocol = FingerprintConfig::normalizeUpstreamProxyProtocol(
+            m_proxyProtocol ? m_proxyProtocol->currentText() : QString());
+        if (protocol != "socks5" && protocol != "http") {
+            return fail(tr("上游代理协议无效: %1\n仅支持 socks5 和 http。")
+                .arg(m_proxyProtocol ? m_proxyProtocol->currentText() : QString()));
+        }
+        if (upstreamHost.isEmpty())
+            return fail(tr("已启用上游代理，但主机为空。"));
+        if (upstreamHost.contains(QRegularExpression("\\s")))
+            return fail(tr("上游代理主机不能包含空白字符: %1").arg(upstreamHost));
+        if (upstreamPort < 1 || upstreamPort > 65535)
+            return fail(tr("上游代理端口无效: %1").arg(upstreamPort));
+    }
+
+    const bool mitmChecked = m_mitmEnable && m_mitmEnable->isChecked();
+    const bool shouldUseMitmProxy = mitmChecked && upstreamChecked && !upstreamHost.isEmpty();
+    if (shouldUseMitmProxy) {
+        const int mitmPort = m_mitmPort ? m_mitmPort->value() : 0;
+        if (mitmPort < 1 || mitmPort > 65535)
+            return fail(tr("MITM 监听端口无效: %1").arg(mitmPort));
+
+        if (!m_proxyManager.isManagingMitmPort(mitmPort)) {
+            QTcpServer probeServer;
+            if (!probeServer.listen(QHostAddress::LocalHost,
+                                    static_cast<quint16>(mitmPort))) {
+                return fail(tr("MITM 端口已被占用或不可监听: 127.0.0.1:%1\n\n错误: %2\n请换一个端口，或关闭占用该端口的程序。")
+                    .arg(mitmPort)
+                    .arg(probeServer.errorString()));
+            }
+            probeServer.close();
+        }
+    }
+
+    return true;
+}
+
+bool MainWindow::confirmLaunchMode()
+{
+    const bool mitmChecked = m_mitmEnable && m_mitmEnable->isChecked();
+    const bool upstreamChecked = m_upstreamProxyEnable
+                                 && m_upstreamProxyEnable->isChecked();
+    if (!mitmChecked || upstreamChecked)
+        return true;
+
+    const auto choice = QMessageBox::question(
+        this,
+        tr("确认启动方式"),
+        tr("已勾选“启用 MITM”，但未勾选“启用上游代理”。\n\n当前启动将跳过本地 MITM 代理，浏览器会直接访问网络。是否继续？"),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    return choice == QMessageBox::Yes;
 }
 
 void MainWindow::pushToUi()
@@ -1037,7 +1356,25 @@ void MainWindow::onPreview()
 
 void MainWindow::onLaunch()
 {
+    auto setLaunchStatus = [this](const QString &message) {
+        statusBar()->showMessage(message);
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    };
+
+    setLaunchStatus(tr("准备启动..."));
     collectFromUi();
+
+    setLaunchStatus(tr("校验启动配置..."));
+    QString err;
+    if (!validateLaunchInputs(&err)) {
+        setLaunchStatus(tr("配置校验失败"));
+        QMessageBox::warning(this, tr("配置校验失败"), err);
+        return;
+    }
+    if (!confirmLaunchMode()) {
+        setLaunchStatus(tr("启动已取消"));
+        return;
+    }
 
     const GeoLangManualOverrides manualOverrides = currentGeoLangManualOverrides();
     const bool hasManualGeoLangOverrides = manualOverrides.longitude
@@ -1047,12 +1384,11 @@ void MainWindow::onLaunch()
                                            || manualOverrides.cmdLang
                                            || manualOverrides.timeZone;
 
-    QString err;
-
     // 鍚姩鍓?鑻ュ惎鐢?IP 瀵归綈,鍏堟煡褰撳墠浠ｇ悊鍑哄彛 IP 骞跺榻愭墍鏈?IP 鐩稿叧鎸囩汗
     QString alignSummary;
     bool alignOk = false;
     if (m_ipAlignEnable && m_ipAlignEnable->isChecked()) {
+        setLaunchStatus(tr("按出口 IP 对齐指纹..."));
         alignOk = alignFingerprintToCurrentIp(&alignSummary, &err, manualOverrides);
         if (!alignOk) {
             // collectFromUi() 宸叉彁鍓嶅皢鎵嬪姩 IP/鏃跺尯鍚屾鍒?m_config/m_launch
@@ -1071,8 +1407,10 @@ void MainWindow::onLaunch()
                 const auto choice = QMessageBox::question(this, tr("IP 对齐失败"),
                     tr("无法按当前 IP 对齐指纹:\n%1\n\n请勾选并填写“手动指定出口信息”备用，或使用静态指纹直接启动。").arg(err),
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-                if (choice != QMessageBox::Yes)
+                if (choice != QMessageBox::Yes) {
+                    setLaunchStatus(tr("启动已取消"));
                     return;
+                }
             }
         } else {
             if (hasManualGeoLangOverrides)
@@ -1086,12 +1424,15 @@ void MainWindow::onLaunch()
 
     // 鎶?鍙兘宸插榻愮殑)閰嶇疆鍐欏叆娲诲姩鎸囩汗(鍥哄畾璺緞)
     const QString activePath = getActiveConfigPath();
+    setLaunchStatus(tr("写入配置..."));
     if (!m_config.saveToFile(activePath, &err)) {
+        setLaunchStatus(tr("写入配置失败"));
         QMessageBox::warning(this, tr("启动失败"),
             tr("无法写入活动指纹:\n%1").arg(err));
         return;
     }
 
+    setLaunchStatus(tr("保存环境状态..."));
     saveCurrentEnvironmentSnapshot();
     saveUiState();
 
@@ -1104,28 +1445,55 @@ void MainWindow::onLaunch()
     const bool shouldUseMitmProxy = m_config.tls.enableMitm && upstreamProxyEnabled;
     if (shouldUseMitmProxy) {
         QString proxyErr;
+        auto proxyStageText = [this](ProxyManager::StartupStage stage) {
+            switch (stage) {
+            case ProxyManager::StartupStage::CheckingExisting:
+                return tr("检查已有代理...");
+            case ProxyManager::StartupStage::ReusingExisting:
+                return tr("复用已就绪代理...");
+            case ProxyManager::StartupStage::StoppingExisting:
+                return tr("停止旧代理...");
+            case ProxyManager::StartupStage::StartingProcess:
+                return tr("启动代理...");
+            case ProxyManager::StartupStage::WaitingForStarted:
+                return tr("等待代理进程启动...");
+            case ProxyManager::StartupStage::WaitingForMitmPort:
+                return tr("等待代理就绪...");
+            case ProxyManager::StartupStage::Ready:
+                return tr("代理已就绪");
+            }
+            return tr("启动代理...");
+        };
         if (!m_proxyManager.ensureRunning(QCoreApplication::applicationDirPath(),
                                           m_config.tls.mitmListenPort,
                                           proxyConfigSignature,
-                                          &proxyErr)) {
+                                          &proxyErr,
+                                          [&](ProxyManager::StartupStage stage) {
+                                              setLaunchStatus(proxyStageText(stage));
+                                          })) {
+            setLaunchStatus(tr("代理启动失败"));
             refreshProxyDiagnostics();
             QMessageBox::warning(this, tr("代理启动失败"), proxyErr);
             return;
         }
         refreshProxyDiagnostics();
     } else {
+        setLaunchStatus(tr("跳过代理启动..."));
         m_proxyManager.stop(2000);
         refreshProxyDiagnostics();
     }
 
     // ---- 鍚姩娴忚鍣?----
+    setLaunchStatus(tr("启动浏览器..."));
     qint64 browserPid = 0;
     if (m_launcher.launch(m_launch, &err, &browserPid)) {
         if (browserPid > 0 && !m_browserPids.contains(browserPid))
             m_browserPids.append(browserPid);
+        setLaunchStatus(tr("浏览器已启动"));
         QMessageBox::information(this, tr("已启动"),
             tr("浏览器已启动"));
     } else {
+        setLaunchStatus(tr("浏览器启动失败"));
         QMessageBox::warning(this, tr("启动失败"), err);
     }
 }

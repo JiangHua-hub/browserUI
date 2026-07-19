@@ -63,6 +63,8 @@ private:
     QWidget *buildDiagnosticsTab();
 
     void collectFromUi();   // UI 控件 -> m_config / m_launch
+    bool validateLaunchInputs(QString *errorMsg) const;
+    bool confirmLaunchMode();
     void pushToUi();
     void rememberGeoLangBaseline();
     GeoLangManualOverrides currentGeoLangManualOverrides() const;        // m_config / m_launch -> UI 控件(用于联动后回填)
@@ -161,6 +163,10 @@ private:
 
     // --- 代理诊断 ---
     QLabel *m_proxyDiagnosticsSummary = nullptr;
+    QLineEdit *m_proxyDiagnosticsHostFilter = nullptr;
+    QComboBox *m_proxyDiagnosticsLevelFilter = nullptr;
+    QLineEdit *m_proxyDiagnosticsTextFilter = nullptr;
+    QCheckBox *m_proxyDiagnosticsFailureOnly = nullptr;
     QPlainTextEdit *m_proxyDiagnosticsBox = nullptr;
 
     // 启动中标记:首次加载预设时不弹信息框
